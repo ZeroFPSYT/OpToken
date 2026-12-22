@@ -5,7 +5,15 @@ export type Measure = {
   contextTokens?: number
   /** Uso semanal menos el tiempo transcurrido de la semana, en puntos. */
   pace?: number
+  /** Gasto estimado de la sesión en dólares (el de /cost). */
+  usd?: number
 }
+/** Cuánto gasto equivale a cuántos puntos de la ventana de 5 h, medido con el uso. */
+export type Rate = { usd: number; points: number }
+/** Última lectura en la que se movió la ventana de 5 h. */
+export type Mark = { five: number; usd: number }
+/** Último paso de la conversación principal. */
+export type LastStep = { model: string; sent?: string; total: number; at: number }
 export type Settings = {
   /** Retomar tras el límite cuando trabaja solo. */
   resume: 'ask' | 'always' | 'never'
@@ -26,9 +34,13 @@ export type Plan = {
   delegate?: string
   /** % de la ventana de 5 h al empezar (para medir el costo real). */
   fiveAtStart?: number
+  /** Gasto de la sesión al empezar. */
+  usdAtStart?: number
   startedAt: number
   /** Al cerrar: costo real en % de la ventana (sin dato si la ventana se reinició en el medio). */
   real?: number
+  /** Al cerrar: gasto de la tarea en dólares. */
+  usd?: number
   endedAt?: number
 }
 export type Step = { agent: string; model: string; sent?: string; read: number; wrote: number; input: number }
@@ -46,8 +58,14 @@ declare module 'claude-code' {
       plan: Plan | null
       /** Llamadas a herramientas con esfuerzo alto desde que empezó el plan. */
       highCalls: number
-      /** Comandos seguidos que fallaron (cualquier comando). */
-      failRun: number
+      /** Comandos seguidos que fallaron, por agente. */
+      failRun: Record<string, number>
+      /** Texto que devolverá la skill que se está cargando. */
+      reply: string | null
+      last: LastStep | null
+      /** Modelos que reescriben todo el caché al cambiar el esfuerzo. */
+      rewrites: string[]
+      mark: Mark | null
       /** ¿Hubo cambios (ediciones o commits) en este turno? */
       worked: boolean
       /** Turnos seguidos sin cambios mientras trabaja solo. */

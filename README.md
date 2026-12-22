@@ -32,14 +32,16 @@ Requires Claude Code with plugin hooks (2.1.296 or later): terminal, desktop app
 
 Always on, with no settings — saving tokens is the whole point:
 
-- **Right effort, not lowest effort.** Claude chats at low effort, plans at high, and executes at the lowest effort that gets it right the first time. On hard work one expensive attempt beats many cheap failed ones, so it raises the effort when a task needs it.
-- **Plan first, enforced.** Before each task Claude opens a plan with the `plan` tool: size (S / M / L), estimated cost as a share of your 5-hour window, the effort it will use and what it will delegate. Without an open plan, edits and commits are refused, so the rule can't be forgotten in a long session.
-- **Real cost, measured.** Closing a plan compares the real cost with the estimate; `/optoken` lists the last tasks (estimated → real) so estimates get better.
+- **Right effort, not lowest effort.** Claude chats at low effort and executes at the lowest effort that gets it right the first time; when a task is large or unclear it plans at high first. On hard work one expensive attempt beats many cheap failed ones, so it raises the effort when a task needs it.
+- **Effort changes that really apply.** Models that take effort per message ignore a new level in the middle of a turn unless the step brings a message, so OpToken sets it through a skill, which brings one. On models that rewrite the whole prompt cache when the effort changes, OpToken notices, warns Claude and stops lowering it after every answer once the conversation is long.
+- **Plan first, enforced.** Before each task Claude opens a plan: size (S / M / L), estimated cost as a share of your 5-hour window, the effort it will use and what it will delegate. Without an open plan, edits, commits and shell commands that clearly change project files are refused, so the rule can't be forgotten in a long session. Temporary folders are free.
+- **Real cost, measured.** Closing a plan compares the real cost with the estimate. OpToken learns how much of your window this session's spending is worth, so small tasks get a figure too and what other sessions spend is left out. Each new plan shows how the last ones of its size went, so estimates get better; `/optoken` lists them.
+- **Few extra requests.** Every request reads the whole conversation again, so small tasks open their plan in the same message as the work, and opening the next plan closes the previous one.
 - **Effort goes back down.** After several steps at high effort inside a plan, Claude is reminded to lower it once the thinking is done.
 - **Check before spending.** A hypothesis is confirmed with the smallest test first; long suites run once at the end.
-- **Trial-and-error alarm.** The same command failing, three different commands failing in a row, or the same file edited three times in a row makes Claude stop, re-diagnose at high effort and explain the new approach.
+- **Trial-and-error alarm.** The same command failing three times, three commands failing in a row, or the same file edited three times with failures in between makes Claude stop, re-diagnose at high effort and explain the new approach. Planned edits in several parts don't trigger it.
 - **Smart delegation.** Subagents only for broad searches, parallel work or a fresh review, each on the cheapest model that fits.
-- **Live status.** Usage, weekly pace, effort and context in the status line; `/optoken` shows the details.
+- **Live status.** Usage, weekly pace, effort and context in the status line; `/optoken` shows the details. You can set the effort yourself with `/optoken:effort high`.
 
 ### Your usage limits
 

@@ -1,7 +1,7 @@
 import { atom, read, update } from 'claude-code'
-import type { Register } from 'claude-code'
+import type { EngineInterface, Register } from 'claude-code'
 
-import type { Effort, Measure, Plan, Settings, Step } from '../types'
+import type { Effort, LastStep, Mark, Measure, Plan, Rate, Settings, Step } from '../types'
 
 const P = 'optoken'
 const measure = atom({ plugin: 'optoken', key: 'measure' } as const, null)
@@ -13,7 +13,11 @@ const warned = atom({ plugin: 'optoken', key: 'warned' } as const, [])
 const solo = atom({ plugin: 'optoken', key: 'solo' } as const, false)
 const plan = atom({ plugin: 'optoken', key: 'plan' } as const, null)
 const highCalls = atom({ plugin: 'optoken', key: 'highCalls' } as const, 0)
-const failRun = atom({ plugin: 'optoken', key: 'failRun' } as const, 0)
+const failRun = atom({ plugin: 'optoken', key: 'failRun' } as const, {})
+const reply = atom({ plugin: 'optoken', key: 'reply' } as const, null)
+const last = atom({ plugin: 'optoken', key: 'last' } as const, null)
+const rewrites = atom({ plugin: 'optoken', key: 'rewrites' } as const, [])
+const mark = atom({ plugin: 'optoken', key: 'mark' } as const, null)
 const worked = atom({ plugin: 'optoken', key: 'worked' } as const, false)
 const idle = atom({ plugin: 'optoken', key: 'idle' } as const, 0)
 
@@ -32,8 +36,14 @@ const IDLE_TURNS = 3
 /** Tareas que se guardan en el registro (`/optoken`). */
 const LOG_MAX = 50
 const HIGH: Effort[] = ['high', 'xhigh', 'max']
-/** Commits: la otra forma de cambiar el proyecto (además de editar archivos). */
-const COMMIT = /\bgit\s+(-C\s+\S+\s+)?commit\b/
+/** Desde este contexto, en modelos que reescriben el caché al cambiar el esfuerzo, conviene no moverlo. */
+const REWRITE_MIN = 30_000
+/** Vida mínima del caché: pasado este tiempo, un caché vacío no se debe al esfuerzo. */
+const CACHE_MS = 5 * 60 * 1000
+/** Puntos de la ventana de 5 h medidos antes de confiar en la equivalencia costo → %. */
+const RATE_MIN = 3
+/** Con esta cantidad de puntos se reduce a la mitad el historial, para que pese más lo reciente. */
+const RATE_MAX = 100
 const RESUMES = ['ask', 'always', 'never'] as const
 const DAYS = ['both', '2', '1'] as const
 
@@ -57,23 +67,25 @@ Then ask these questions one at a time with AskUserQuestion (multiple choice, in
 1. When the user asks you to keep working without them, do you resume after the usage limit resets? Ask each time (recommended) / Always / Never.
 2. Use the weekly limit that is about to expire unused? A cloud session opens by itself before the weekly reset and does small, safe tasks of one project. Yes (recommended) / No.
 3. Which project? Offer the user's projects, most recent first: cloud repositories (list_repos, when that tool exists) and local ones (folders under ~/.claude/projects that still exist). The routine runs in the cloud, so the project needs a GitHub repository.
-4. When? Both days (recommended) / 2 days before the reset / 1 day before, with the times in the user's local time, computed from the seven_day reset in \`effort\` status.
+4. When? Both days (recommended) / 2 days before the reset / 1 day before, with the times in the user's local time, computed from the seven_day reset in the \`optoken\` tool's status.
 
 Then save the answers with \`optoken\` settings_set, set up the weekly routine with the weekly skill (optoken:weekly) (or remove it when the answer to 2 is no) and confirm in one line.`
 
 const DIRECTIVE = `# OpToken (budget self-regulation)
 
-Goal: the best result at the lowest cost. The \`effort\` tool (optoken plugin) sets your reasoning effort for the next requests and reports the usage limits. Effort starts at low and returns to low after every answer.
+Goal: the best result at the lowest cost. Two skills of the optoken plugin drive it, called with the Skill tool: \`optoken:effort\` sets your reasoning effort from the next step on ("status" reports the usage limits) and \`optoken:plan\` opens and closes a task. Effort starts at low and returns to low after every answer, or to the plan's effort while a plan is open.
 
 1. Conversation and questions: stay at low.
-2. Every task that changes something (each one, also the next one in the same turn): first call \`effort\` with high and think the cheapest way to the best result, then call \`plan\` with start: task, size (S / M / L), estimated cost as % of the 5-hour window, the effort to execute it (the lowest that executes without errors) and what you will delegate and to which model. \`plan\` sets that effort; tell the user the plan in one short line. Edits and commits are refused while no plan is open.
-3. When the task is done, call \`plan\` with done: it measures the real cost against your estimate. Close it before starting the next task.
-4. While working: if the rest is mechanical, lower the effort; if something turns hard, raise it. A change applies from the next request, so no work is lost.
-5. Limits, with the user present: before a big step compare its estimated cost with the margin left (\`effort\` with status). When the margin gets short, tell the user in one line; they decide whether to go on.
-6. Working alone: only after the user explicitly asks you to keep working without them (e.g. "keep going, I'm off to bed"). Then call \`optoken\` with solo_start (solo_stop when they are back) and follow what it answers. Pick work you can finish before 95% of the 5-hour window: large tasks with a wide margin, small ones with little; when nothing fits, pause. At 95% or on a pause: save the state (commit + push), schedule the continuation as the resume setting says and tell the user in one line.
-7. Delegation (this counts as the user's permission): spawn subagents without asking for broad searches, independent parallel work or a fresh-eyes review; never for small tasks, since a subagent starts cold. Haiku for broad or mechanical searches, Sonnet for simple code with a plan, Opus for planning and diagnosis. Subagents run at medium effort.
-8. When the plugin flags trial and error: switch to high, redo the diagnosis from scratch and explain the new approach before continuing.
-9. Read only what you need (search, read parts, never reread).
+2. Every task that changes something needs an open plan; edits and commits are refused without one. Args: "size | cost | effort | task | delegation": size S / M / L, cost as % of the 5-hour window, the lowest effort that executes without errors. Tell the user the plan in one short line.
+   - Small and clear (S): open the plan directly, in the same message as the first calls of the work.
+   - M, L or unclear: first \`optoken:effort\` high, find the cheapest way to the best result, then open the plan.
+3. Close it with "done" in the same message as the last call of the task, or open the next plan, which closes the previous one. The real cost is measured against your estimate, and the next plan shows how your estimates went: correct them.
+4. While working: if the rest is mechanical, lower the effort; if something turns hard, raise it.
+5. Every request reads the whole conversation again, so requests are the main cost: send independent calls together, chain commands that need no decision in between, search and read parts, keep outputs short, never reread.
+6. Limits, with the user present: when a plan does not fit the margin left, tell the user in one line; they decide whether to go on.
+7. Working alone: only after the user explicitly asks you to keep working without them (e.g. "keep going, I'm off to bed"). Then call the \`optoken\` tool with solo_start (solo_stop when they are back) and follow what it answers. Pick work you can finish before 95% of the 5-hour window: large tasks with a wide margin, small ones with little; when nothing fits, pause. At 95% or on a pause: save the state (commit + push), schedule the continuation as the resume setting says and tell the user in one line.
+8. Delegation (this counts as the user's permission): spawn subagents without asking for broad searches, independent parallel work or a fresh-eyes review; never for small tasks, since a subagent starts cold. Haiku for broad or mechanical searches, Sonnet for simple code with a plan, Opus for planning and diagnosis. Subagents run at medium effort unless the call sets another.
+9. When the plugin flags trial and error: switch to high, redo the diagnosis from scratch and explain the new approach before continuing.
 10. Check before spending: confirm a hypothesis with the smallest test that can disprove it before a fix; run long suites (browser, end to end) once at the end, not after every small change.
 11. Working with another session: before taking a task, read what it has taken and announce yours; never both on the same task without agreeing who touches which files.`
 
@@ -113,15 +125,20 @@ function toMeasure(
   rateLimits: readonly { kind: string; percentUsed: number; resetsAt?: string }[],
   contextTokens: number | undefined,
   now: number,
+  usd?: number,
 ): Measure {
-  const limits = rateLimits.map(l => ({ kind: l.kind, percentUsed: l.percentUsed, resetsAt: l.resetsAt }))
+  // Una ventana cuyo reinicio ya pasó está vacía, aunque la última respuesta no lo sepa todavía.
+  const limits = rateLimits.map(l => {
+    const isOver = l.resetsAt !== undefined && Date.parse(l.resetsAt) <= now
+    return { kind: l.kind, percentUsed: isOver ? 0 : l.percentUsed, resetsAt: l.resetsAt }
+  })
   const week = limits.find(l => l.kind === 'seven_day')
   let pace: number | undefined
   if (week?.resetsAt) {
     const left = Date.parse(week.resetsAt) - now
     if (Number.isFinite(left)) pace = week.percentUsed - (1 - Math.min(Math.max(left / WEEK_MS, 0), 1)) * 100
   }
-  return { limits, contextTokens, pace }
+  return { limits, contextTokens, pace, usd }
 }
 
 function atLimit(s: Settings): string {
@@ -139,7 +156,7 @@ async function getSettings($: { store: { get: (k: string) => Promise<unknown> } 
 function resumeText(s: Settings): string {
   if (s.resume === 'never') return 'Resume setting: never. At 95% or on a pause, save the state and stop; do not schedule a continuation.'
   const how =
-    'schedule the continuation at the 5-hour reset plus 10 minutes (resetsAt in `effort` status; send_later in cloud sessions, a one-shot CronCreate locally)'
+    'schedule the continuation at the 5-hour reset plus 10 minutes (five_hour reset, from the `optoken` tool, action status; send_later in cloud sessions, a one-shot CronCreate locally)'
   if (s.resume === 'always') return `Resume setting: always. At 95% or on a pause, save the state and ${how}.`
   return `Resume setting: ask. Ask the user now, once, whether to resume after the limit (yes / no). If yes, at 95% or on a pause, save the state and ${how}; if no, save the state and stop.`
 }
@@ -158,49 +175,186 @@ async function getLog($: { store: { get: (k: string) => Promise<unknown> } }): P
   }
 }
 
+async function getRate($: { store: { get: (k: string) => Promise<unknown> } }): Promise<Rate> {
+  try {
+    const v = (await $.store.get('rate')) as Rate | undefined
+    return v && v.points > 0 ? v : { usd: 0, points: 0 }
+  } catch {
+    return { usd: 0, points: 0 }
+  }
+}
+
+/** Costo real en % de la ventana: por el gasto de esta sesión si ya se sabe cuánto vale un punto. */
+function realCost(p: Plan, rate: Rate): number | undefined {
+  if (p.usd !== undefined && rate.points >= RATE_MIN && rate.usd > 0) return Math.round((p.usd / (rate.usd / rate.points)) * 10) / 10
+  return p.real
+}
+
+/** Cómo salieron las últimas tareas de ese tamaño, para corregir la próxima estimación. */
+function history(log: Plan[], size: Plan['size'], rate: Rate): string {
+  const done = log
+    .filter(p => p.size === size)
+    .map(p => ({ cost: p.cost, real: realCost(p, rate) }))
+    .filter((p): p is { cost: number; real: number } => p.real !== undefined)
+    .slice(-10)
+  if (done.length < 2) return ''
+  const median = (v: number[]) => {
+    const o = [...v].sort((a, b) => a - b)
+    const i = o.length >> 1
+    return Math.round((o.length % 2 ? o[i]! : (o[i - 1]! + o[i]!) / 2) * 10) / 10
+  }
+  return `Your last ${done.length} ${size} tasks: median estimate ${median(done.map(p => p.cost))}%, median real ${median(done.map(p => p.real))}%.`
+}
+
+/** Carpetas de trabajo temporal o del propio Claude: escribir ahí no cambia el proyecto. */
+function isScratch(path: string): boolean {
+  return /^(&|\/tmp\b|\/private\/tmp\b|\/var\/(tmp|folders)\b|\/dev\/|\$)/.test(path) || /\/\.claude\/(plans|projects)\/|[\\/]AppData[\\/]Local[\\/]Temp[\\/]/i.test(path)
+}
+
+/** ¿El comando cambia archivos del proyecto? Solo lo evidente: ante la duda no frena. */
+function changesProject(command: string): boolean {
+  const plain = command
+    .replace(/<<-?\s*(['"]?)(\w+)\1([^\n]*)\n(?:[\s\S]*?\n)?\s*\2(?=\s|$)/g, '$3')
+    .replace(/'([^']*)'|"((?:\\.|[^"\\])*)"/g, (_, a?: string, b?: string) => {
+      const text = a ?? b ?? ''
+      return /^[\w./$~{}-]+$/.test(text) ? text : 'Q'
+    })
+  let scratch = false
+  for (const part of plain.split(/[;\n]|&&|\|\|?/)) {
+    const cmd = part.trim().replace(/^[({]\s*/, '')
+    const cd = /^cd\s+(\S+)/.exec(cmd)
+    if (cd) scratch = isScratch(cd[1]!)
+    if (scratch) continue
+    if (/^(?:\w+=\S*\s+)*git\s+(?:-\S+(?:\s+[^-\s]\S*)?\s+)*?(?:commit|cherry-pick|revert|apply|am|mv|rm)(?=\s|$)/.test(cmd)) return true
+    const inPlace = /^(?:sed|perl)\s(?:.*\s)?(?:-[a-zA-Z]*i\S*|--in-place\S*)(?=\s|$)/.test(cmd) && !/\s-M/.test(cmd)
+    if ((inPlace || /^(?:patch|tee)(?=\s|$)/.test(cmd)) && !cmd.split(/\s+/).slice(1).some(isScratch)) return true
+    for (const m of cmd.matchAll(/(?:^|[^=\-<])>{1,2}\s*([^\s)>]+)/g)) if (!isScratch(m[1]!)) return true
+  }
+  return false
+}
+
+type Engine = EngineInterface
+
+/** Lectura al momento; si no hay, la última que llegó. */
+async function fresh($: Engine): Promise<Measure | null> {
+  try {
+    const u = await $.session.usage()
+    if (u.rateLimits.length) return toMeasure(u.rateLimits, u.context.tokens, await $.clock.now(), u.cost?.usd)
+  } catch {}
+  return read($, measure)
+}
+
+async function runEffort($: Engine, args: string): Promise<string> {
+  const chosen = EFFORTS.find(x => x === args.trim().toLowerCase())
+  if (chosen) {
+    await update($, wanted, () => chosen)
+    await update($, highCalls, () => 0)
+  }
+  const text = status(await fresh($), await read($, wanted))
+  const seen = await read($, last)
+  const cost =
+    chosen && seen && seen.sent !== chosen && seen.total > REWRITE_MIN && (await read($, rewrites)).includes(seen.model)
+      ? `\nThis model writes its whole cache again when the effort changes (~${Math.round(seen.total / 1000)}k tokens): change it only when it clearly pays.`
+      : ''
+  return (chosen ? `Effort set to ${chosen}. Carry on.\n` : '') + text + cost
+}
+
+async function closePlan($: Engine, open: Plan, m: Measure | null): Promise<string> {
+  const five = percent(m, 'five_hour')
+  const points = five !== undefined && open.fiveAtStart !== undefined && five >= open.fiveAtStart ? five - open.fiveAtStart : undefined
+  const usd = m?.usd !== undefined && open.usdAtStart !== undefined && m.usd >= open.usdAtStart ? m.usd - open.usdAtStart : undefined
+  const real = realCost({ ...open, usd, real: points }, await getRate($))
+  await update($, plan, () => null)
+  await update($, strikes, () => ({}))
+  await $.store.set('log', [...(await getLog($)), { ...open, real, usd, endedAt: await $.clock.now() }].slice(-LOG_MAX))
+  if (real === undefined) {
+    const isReset = five !== undefined && open.fiveAtStart !== undefined
+    return `Plan closed: ${open.task}: real cost unknown (${isReset ? 'the 5-hour window reset meanwhile' : 'no usage reading yet when it started'}).`
+  }
+  return `Plan closed: ${open.task}: real ${real}% against ${open.cost}% estimated${real > open.cost * 1.5 + 1 ? ': well over the estimate, estimate higher next time' : ''}.`
+}
+
+/** Abre o cierra un plan. `error` cuando no se entiende el pedido. */
+async function runPlan($: Engine, args: string): Promise<{ text: string } | { error: string }> {
+  const open = await read($, plan)
+  if (/^\s*done\s*$/i.test(args)) {
+    if (!open) return { text: 'No plan is open. Carry on.' }
+    const text = await closePlan($, open, await fresh($))
+    // Sin plan, lo que queda del turno es contarlo.
+    await update($, wanted, () => null)
+    return { text: `${text} Tell the user in one line.` }
+  }
+  const [size0, cost0, effort0, task, ...rest] = args.split('|').map(x => x.trim())
+  const size = SIZES.find(x => x === size0?.toUpperCase())
+  const cost = Number.parseFloat((cost0 ?? '').replace(/^[~<≈\s]+/, '').replace(',', '.'))
+  const effort = EFFORTS.find(x => x === effort0?.toLowerCase())
+  if (!size || !Number.isFinite(cost) || !effort || !task)
+    return { error: 'OpToken: args must be "size | cost | effort | task | delegation", e.g. "S | 1 | medium | fix the login test | nothing", or "done".' }
+  const m = await fresh($)
+  const lines: string[] = []
+  if (open) lines.push(await closePlan($, open, m))
+  const five = percent(m, 'five_hour')
+  const p: Plan = {
+    task,
+    size,
+    cost,
+    effort,
+    delegate: rest.join(' | ') || undefined,
+    fiveAtStart: five,
+    usdAtStart: m?.usd,
+    startedAt: await $.clock.now(),
+  }
+  await update($, plan, () => p)
+  await update($, wanted, () => effort)
+  await update($, highCalls, () => 0)
+  lines.push(`Plan open: ${planLine(p)}. Effort set to ${effort}. Tell the user this line and work.`)
+  const past = history(await getLog($), size, await getRate($))
+  if (past) lines.push(past)
+  if (five !== undefined && five + cost > 95)
+    lines.push(
+      `It does not fit: the 5-hour window is at ${five}%. ${(await read($, solo)) ? 'Take a smaller task or pause.' : 'Tell the user in one line; they decide whether to go on.'}`,
+    )
+  return { text: lines.join('\n') }
+}
+
+/** Aprende cuánto gasto de la sesión equivale a un punto de la ventana de 5 h. */
+async function learnRate($: Engine, five: number, usd: number | undefined): Promise<void> {
+  if (usd === undefined) return
+  const from: Mark | null = await read($, mark)
+  if (from && five === from.five && usd >= from.usd) return
+  await update($, mark, () => ({ five, usd }))
+  // Sin gasto propio, el punto lo consumió otra sesión.
+  if (!from || five < from.five || usd <= from.usd) return
+  const r = await getRate($)
+  const k = r.points >= RATE_MAX ? 0.5 : 1
+  await $.store.set('rate', { usd: r.usd * k + usd - from.usd, points: r.points * k + five - from.five })
+}
+
+/** La respuesta que dejó preparada `tool.call`, una sola vez. */
+async function takeReply($: Engine): Promise<string | null> {
+  const ready = await read($, reply)
+  if (ready !== null) await update($, reply, () => null)
+  return ready
+}
+
+function typedArgs(text: string): string {
+  return /ARGUMENTS:\s*([\s\S]*)$/.exec(text)?.[1] ?? ''
+}
+
 export const register: Register = on => {
   on('session.start', async ($, e, next) => {
     await $.tool.register({
-      name: 'effort',
-      description:
-        'OpToken: sets the reasoning effort for the next requests (low, medium, high, xhigh, max) or, with "status", only reports the usage limits, weekly pace, effort and context.',
-      inputSchema: {
-        type: 'object',
-        properties: { effort: { type: 'string', enum: [...EFFORTS, 'status'] } },
-        required: ['effort'],
-      },
-      isDeferred: false,
-    })
-    await $.tool.register({
       name: 'optoken',
       description:
-        'OpToken: settings_get / settings_set read or save the user settings (resume, weekly, project, days); solo_start / solo_stop mark when you work alone after the user explicitly asked you to.',
+        'OpToken: status reports the usage limits, weekly pace, effort and context; settings_get / settings_set read or save the user settings (resume, weekly, project, days); solo_start / solo_stop mark when you work alone after the user explicitly asked you to.',
       inputSchema: {
         type: 'object',
         properties: {
-          action: { type: 'string', enum: ['settings_get', 'settings_set', 'solo_start', 'solo_stop'] },
+          action: { type: 'string', enum: ['status', 'settings_get', 'settings_set', 'solo_start', 'solo_stop'] },
           resume: { type: 'string', enum: [...RESUMES] },
           weekly: { type: 'boolean' },
           project: { type: 'string', description: 'GitHub owner/repo for the weekly routine' },
           days: { type: 'string', enum: [...DAYS] },
-        },
-        required: ['action'],
-      },
-      isDeferred: false,
-    })
-    await $.tool.register({
-      name: 'plan',
-      description:
-        'OpToken: start declares a task before changing anything (task, size, estimated cost as % of the 5-hour window, effort to execute it, delegation) and sets that effort; done closes it and reports the real cost against the estimate. Edits and commits are refused while no plan is open.',
-      inputSchema: {
-        type: 'object',
-        properties: {
-          action: { type: 'string', enum: ['start', 'done'] },
-          task: { type: 'string' },
-          size: { type: 'string', enum: [...SIZES] },
-          cost: { type: 'number', description: 'Estimated cost, % of the 5-hour window' },
-          effort: { type: 'string', enum: [...EFFORTS] },
-          delegate: { type: 'string', description: 'What goes to which model, or "nothing"' },
         },
         required: ['action'],
       },
@@ -218,22 +372,49 @@ export const register: Register = on => {
   // Warnings also ride on the next prompt, for turns that use no tool.
   on('prompt.submit', async ($, e, next) => {
     if (/^\s*op\s*token\s*$/i.test(e.text)) return next({ ...e, context: [...(e.context ?? []), MENU] })
-    const queued = await read($, pending)
-    if (!queued.length) return next(e)
-    await update($, pending, () => [])
-    return next({ ...e, context: [...(e.context ?? []), ...queued] })
+    const notes = [...(await read($, pending))]
+    if (notes.length) await update($, pending, () => [])
+    // Solo al empezar un turno: dentro de uno, Claude ya sabe en qué anda.
+    if (e.turnId === undefined) {
+      const open = await read($, plan)
+      if (open) notes.push(`OpToken: the plan "${open.task}" is still open. If that task is finished, close it (optoken:plan done).`)
+      if ((await read($, solo)) && ['composer', 'bridge', 'sdk'].includes(e.origin?.kind))
+        notes.push('OpToken: you are marked as working alone. If this message is from the user and they are back, call the optoken tool with solo_stop.')
+    }
+    return next(notes.length ? { ...e, context: [...(e.context ?? []), ...notes] } : e)
   }).catch(($, e, next) => next(e))
 
+  // Lo que Claude lee de las dos skills es el resultado, no el texto del archivo.
+  // Sin respuesta preparada, la escribió el usuario (`/optoken:effort high`).
+  on('skill.prompt', { skill: 'optoken:effort' }, async ($, e) => ({ text: (await takeReply($)) ?? (await runEffort($, typedArgs(e.text))) }))
+  on('skill.prompt', { skill: 'optoken:plan' }, async ($, e) => {
+    const ready = await takeReply($)
+    if (ready !== null) return { text: ready }
+    const res = await runPlan($, typedArgs(e.text))
+    return { text: 'error' in res ? res.error : res.text }
+  })
+
   on('turn.start', async ($, e, next) => {
+    if (e.agentId !== undefined) return next(e)
     // Edits to one file are counted per turn; a failing command keeps its count
     // across turns ("try again") until it succeeds.
-    await update($, strikes, s => Object.fromEntries(Object.entries(s).filter(([k]) => k.includes('|cmd:'))))
+    await update($, strikes, s => Object.fromEntries(Object.entries(s).filter(([k]) => k.includes('|cmd:') || !k.startsWith('main|'))))
     await update($, worked, () => false)
     return next(e)
   })
 
   on('tool.call', async ($, e, next) => {
     const main = e.agentId === undefined
+
+    // Sin plan no se cambia nada: ni ediciones ni commits (los subagentes trabajan dentro del plan de quien los lanzó).
+    const target = e as unknown as { file_path?: string; notebook_path?: string }
+    const path = target.file_path ?? target.notebook_path ?? ''
+    const changes = EDIT_TOOLS.includes(e.tool) ? !isScratch(path) : e.tool === 'Bash' && changesProject(e.command)
+    if (main && changes && !(await read($, plan)))
+      return {
+        deny: 'OpToken: no plan is open. Open one with the Skill tool, optoken:plan, args "size | cost | effort | task | delegation" (if the task is not small and clear, optoken:effort high first and think the cheapest way), and send this again in the same message.',
+      }
+
     const notes: string[] = []
     if (main) {
       const queued = await read($, pending)
@@ -243,62 +424,26 @@ export const register: Register = on => {
       }
     }
 
-    if (e.tool === `mcp__${P}__effort`) {
-      const value = (e as unknown as { effort?: string }).effort
-      const chosen = EFFORTS.find(x => x === value)
-      if (chosen) await update($, wanted, () => chosen)
-      const text = status(await read($, measure), await read($, wanted))
-      return { result: chosen ? `Effort set to ${chosen}.\n${text}` : text, ...(notes.length ? { context: notes } : {}) }
-    }
-
-    if (e.tool === `mcp__${P}__plan`) {
-      const a = e as unknown as { action?: string; task?: string; size?: string; cost?: number; effort?: string; delegate?: string }
-      const open = await read($, plan)
-      const five = percent(await read($, measure), 'five_hour')
-      const now = await $.clock.now()
-      let text: string
-      if (a.action === 'start') {
-        const size = SIZES.find(x => x === a.size)
-        const effort = EFFORTS.find(x => x === a.effort)
-        if (open) text = `A plan is still open (${planLine(open)}). Close it with done first.`
-        else if (!a.task || !size || typeof a.cost !== 'number' || !effort)
-          text = 'start needs task, size (S/M/L), cost (% of the 5-hour window) and effort.'
-        else {
-          const p: Plan = { task: a.task, size, cost: a.cost, effort, delegate: a.delegate, fiveAtStart: five, startedAt: now }
-          await update($, plan, () => p)
-          await update($, wanted, () => effort)
-          await update($, highCalls, () => 0)
-          text = `Plan open: ${planLine(p)}. Effort set to ${effort}. Tell the user this line, then work.`
-        }
-      } else if (a.action === 'done') {
-        if (!open) text = 'No plan is open.'
-        else {
-          const real = five !== undefined && open.fiveAtStart !== undefined && five >= open.fiveAtStart ? five - open.fiveAtStart : undefined
-          const closed: Plan = { ...open, real, endedAt: now }
-          await update($, plan, () => null)
-          const log = [...(await getLog($)), closed].slice(-LOG_MAX)
-          await $.store.set('log', log)
-          const verdict =
-            real === undefined
-              ? 'real cost unknown (the 5-hour window reset meanwhile)'
-              : `real ${real}% against ${open.cost}% estimated${real > open.cost * 1.5 + 1 ? ': well over the estimate, estimate higher next time' : ''}`
-          text = `Plan closed: ${open.task}: ${verdict}. Tell the user in one line.`
-        }
-      } else text = open ? `Open plan: ${planLine(open)}` : 'No plan is open.'
-      return { result: text, ...(notes.length ? { context: notes } : {}) }
-    }
-
-    // Sin plan no se cambia nada: ni ediciones ni commits (los subagentes trabajan dentro del plan de quien los lanzó).
-    const changes = EDIT_TOOLS.includes(e.tool) || (e.tool === 'Bash' && COMMIT.test(e.command))
-    if (main && changes && !(await read($, plan)))
-      return {
-        deny: 'OpToken: no plan is open. Call effort with high, think the cheapest way, then call plan with start (task, size, estimated cost %, effort, delegation) and try again.',
+    // El esfuerzo va por skills y no por herramientas: a mitad de turno, los modelos con esfuerzo
+    // por mensaje solo toman un nivel nuevo si el paso trae un mensaje, y cargar una skill trae uno.
+    if (e.tool === 'Skill') {
+      const { skill, args } = e as unknown as { skill?: string; args?: string }
+      if (skill === `${P}:effort` || skill === `${P}:plan`) {
+        if (!main) return { deny: 'OpToken: only the main conversation sets the effort and the plan. Carry on with your task.' }
+        const res = skill === `${P}:plan` ? await runPlan($, args ?? '') : { text: await runEffort($, args ?? '') }
+        if ('error' in res) return { deny: res.error }
+        await update($, reply, () => res.text)
+        const ran = await next(e)
+        if (ran.deny !== undefined || ran.isError) await update($, reply, () => null)
+        return notes.length && ran.deny === undefined ? { ...ran, context: [...(ran.context ?? []), ...notes] } : ran
       }
+    }
+
     if (main && (await read($, plan)) && HIGH.includes((await read($, wanted)) ?? DEFAULT_EFFORT)) {
       let n = 0
       await update($, highCalls, c => (n = c + 1))
       if (n === HIGH_CALLS)
-        notes.push(`OpToken: ${n} steps at high effort in this plan. If the planning is done and the rest is mechanical, lower the effort now.`)
+        notes.push(`OpToken: ${n} steps at high effort in this plan. If the planning is done and the rest is mechanical, lower the effort now (optoken:effort).`)
     }
 
     if (e.tool === `mcp__${P}__optoken`) {
@@ -320,60 +465,62 @@ export const register: Register = on => {
       } else if (a.action === 'solo_stop') {
         await update($, solo, () => false)
         text = 'Back with the user: warn about the margin, they decide.'
-      } else text = 'Settings:'
-      return { result: `${text}\n${JSON.stringify(s)}`, ...(notes.length ? { context: notes } : {}) }
+      } else if (a.action === 'status') text = status(await fresh($), await read($, wanted))
+      else text = 'Settings:'
+      return { result: a.action === 'status' ? text : `${text}\n${JSON.stringify(s)}`, ...(notes.length ? { context: notes } : {}) }
     }
 
     const res = await next(e)
     if (res.deny !== undefined) return res
-    if (main && changes) await update($, worked, () => true)
-    if (e.tool === 'Bash') {
-      let run = 0
-      await update($, failRun, c => (run = res.isError === true ? c + 1 : 0))
-      if (run > 0 && run % STRIKES === 0)
-        notes.push(
-          `OpToken: ${run} commands failed in a row (different ones). If this is trial and error, stop: call effort with high, redo the diagnosis from scratch and explain the new approach before continuing.`,
-        )
-    }
+    if (changes) await update($, worked, () => true)
 
-    let key: string | undefined
+    // Prueba y error, por agente: el mismo comando que vuelve a fallar, varios distintos seguidos,
+    // o el mismo archivo editado una y otra vez con fallas en el medio.
+    const who = e.agentId ?? 'main'
+    let what: string | undefined
+    const bump = async (id: string): Promise<number> => {
+      let n = 0
+      await update($, strikes, s => ({ ...s, [id]: (n = (s[id] ?? 0) + 1) }))
+      return n
+    }
     if (e.tool === 'Bash') {
-      if (res.isError === true) key = `cmd:${e.command.trim()}`
-      else {
-        const ok = `${e.agentId ?? 'main'}|cmd:${e.command.trim()}`
-        await update($, strikes, s => (ok in s ? Object.fromEntries(Object.entries(s).filter(([k]) => k !== ok)) : s))
+      const id = `${who}|cmd:${e.command.trim()}`
+      const failed = res.isError === true
+      let run = 0
+      await update($, failRun, f => ({ ...f, [who]: (run = failed ? (f[who] ?? 0) + 1 : 0) }))
+      if (failed) {
+        await bump(`${who}|fails`)
+        const same = await bump(id)
+        if (same % STRIKES === 0) what = `the same command failed ${same} times`
+        else if (run % STRIKES === 0) what = `${run} commands failed in a row`
+      } else await update($, strikes, s => (id in s ? Object.fromEntries(Object.entries(s).filter(([k]) => k !== id)) : s))
+    } else if (EDIT_TOOLS.includes(e.tool) && res.isError !== true) {
+      const s = await read($, strikes)
+      const fails = s[`${who}|fails`] ?? 0
+      if (fails > (s[`${who}|seen:${path}`] ?? 0)) {
+        await update($, strikes, x => ({ ...x, [`${who}|seen:${path}`]: fails }))
+        const n = await bump(`${who}|file:${path}`)
+        if (n % STRIKES === 0) what = `the same file was edited ${n} times with failures in between`
       }
     }
-    else if (EDIT_TOOLS.includes(e.tool)) {
-      const path = (e as unknown as { file_path?: string; notebook_path?: string })
-      key = `file:${path.file_path ?? path.notebook_path ?? ''}`
-    }
-    if (key) {
-      const id = `${e.agentId ?? 'main'}|${key}`
-      let count = 0
-      await update($, strikes, s => {
-        count = (s[id] ?? 0) + 1
-        return { ...s, [id]: count }
-      })
-      if (count % STRIKES === 0) {
-        const what = key.startsWith('cmd:') ? `the same command failed ${count} times` : `the same file was edited ${count} times`
-        notes.push(
-          `OpToken: ${what} in a row. If this is trial and error, stop: call effort with high, redo the diagnosis from scratch and explain the new approach before continuing. If it is planned work in several parts, carry on.`,
-        )
-        if (main) $.ui.toast(`OpToken: posible prueba y error (${count}×)`)
-      }
+    if (what) {
+      notes.push(
+        `OpToken: ${what}. If this is trial and error, stop: ${main ? 'call optoken:effort with high, ' : ''}redo the diagnosis from scratch and explain the new approach before continuing.`,
+      )
+      if (main) $.ui.toast('OpToken: posible prueba y error')
     }
 
     return notes.length ? { ...res, context: [...(res.context ?? []), ...notes] } : res
   }).catch(($, e, next) => next(e))
 
   on('session.measure', async ($, e, next) => {
-    const m = toMeasure(e.rateLimits, e.context.tokens, await $.clock.now())
+    const m = toMeasure(e.rateLimits, e.context.tokens, await $.clock.now(), e.cost?.usd)
     const before = percent(await read($, measure), 'five_hour')
     await update($, measure, () => m)
 
     const five = percent(m, 'five_hour')
     if (five !== undefined) {
+      await learnRate($, five, m.usd)
       if (before !== undefined && five < before) await update($, warned, () => [])
       const done = await read($, warned)
       const notes: string[] = []
@@ -401,9 +548,16 @@ export const register: Register = on => {
   })
 
   on('turn.step', async function* ($, e, next) {
-    const w = (await read($, wanted)) ?? DEFAULT_EFFORT
-    const override = e.effort !== undefined
-    const sent = e.agentId === undefined ? w : SUBAGENT_EFFORT
+    const main = e.agentId === undefined
+    const sent = main ? ((await read($, wanted)) ?? DEFAULT_EFFORT) : SUBAGENT_EFFORT
+    let override = e.effort !== undefined
+    if (override && !main) {
+      // Un esfuerzo pedido para ese agente (en la llamada o en su definición) se respeta.
+      try {
+        if ((await $.agent.list()).find(a => a.id === e.agentId)?.effort !== undefined) override = false
+      } catch {}
+    }
+    const at = await $.clock.now()
     const res = yield* next(override ? { ...e, effort: sent } : e)
     const u = res.usage
     const step: Step = {
@@ -415,20 +569,32 @@ export const register: Register = on => {
       input: u?.input_tokens ?? 0,
     }
     await update($, steps, s => [...s, step].slice(-10))
+    if (main && u) {
+      const seen = await read($, last)
+      const total = step.read + step.wrote + step.input
+      // Cambió solo el esfuerzo, con el caché vigente, y se perdió: este modelo lo reescribe entero.
+      const lost =
+        seen !== null && seen.model === step.model && seen.sent !== step.sent && at - seen.at < CACHE_MS && total >= seen.total && step.read < seen.total / 2
+      if (lost) await update($, rewrites, r => (r.includes(step.model) ? r : [...r, step.model]))
+      const now: LastStep = { model: step.model, sent: step.sent, total, at }
+      await update($, last, () => now)
+    }
     return res
   })
 
   on('turn.complete', async ($, e, next) => {
     const res = await next(e)
-    if (e.agentId || e.reason !== 'answer') return res
-    // Fresh figures: this turn's session.measure arrives after the line is drawn.
-    let m = await read($, measure)
-    try {
-      const u = await $.session.usage()
-      if (u.rateLimits.length) m = toMeasure(u.rateLimits, u.context.tokens, await $.clock.now())
-    } catch {}
+    if (e.agentId) return res
     const used = (await read($, wanted)) ?? DEFAULT_EFFORT
-    await update($, wanted, () => null)
+    // Vuelve a bajo, o al esfuerzo del plan si sigue abierto. En modelos que reescriben el caché
+    // con cada cambio y con mucho contexto, bajarlo cuesta más que dejarlo.
+    const open = await read($, plan)
+    const seen = await read($, last)
+    const hold = seen !== null && seen.total > REWRITE_MIN && (await read($, rewrites)).includes(seen.model)
+    if (open || !hold) await update($, wanted, () => open?.effort ?? null)
+    if (e.reason !== 'answer') return res
+    // Fresh figures: this turn's session.measure arrives after the line is drawn.
+    const m = await fresh($)
     // Trabajando solo, turnos seguidos sin cambios: despertares que gastan sin aportar.
     if (await read($, solo)) {
       let n = 0
@@ -448,7 +614,8 @@ export const register: Register = on => {
       x => `${x.agent} ${x.model} esfuerzo=${x.sent ?? '—'} caché=${x.read} escrito=${x.wrote} nuevo=${x.input}`,
     )
     const open = await read($, plan)
-    const log = (await getLog($)).slice(-10).map(p => `  ${planLine(p)}`)
+    const rate = await getRate($)
+    const log = (await getLog($)).slice(-10).map(p => `  ${planLine({ ...p, real: realCost(p, rate) })}`)
     return {
       text: [
         status(await read($, measure), await read($, wanted)),
