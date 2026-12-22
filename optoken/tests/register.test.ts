@@ -301,7 +301,7 @@ test('steps carry the effort, agents keep one set for them, and a model that rew
   on('agent.list', () => ({ value: [{ id: 'plain' }, { id: 'set', effort: 'high' }] }) as never)
   const sent: unknown[] = []
   let cached = 0
-  on('turn.step', async function* ($, e) {
+  on('turn.step', async function* ($: unknown, e: any) {
     sent.push(e.effort)
     const usage = { input_tokens: 0, output_tokens: 1, cache_read_input_tokens: cached, cache_creation_input_tokens: 80_000 - cached, model: e.model }
     return { turnId: e.turnId, index: e.index, answer: '', toolUses: [], stopReason: 'end_turn', usage } as never
